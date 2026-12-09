@@ -24,7 +24,13 @@ logger = logging.getLogger(__name__)
 
 wellknown_router = APIRouter(tags=["discovery"])
 
+# Scopes of our own API keys. NOT advertised as OAuth scopes: MCP clients copy
+# scopes_supported into the authorization request, and the authorization
+# server (Clerk) only knows identity scopes -- asking it for "read" fails the
+# whole login.
 SCOPES = ["read", "write", "billing"]
+# What an OAuth client should request: enough to identify the user by email.
+OAUTH_SCOPES = ["openid", "profile", "email"]
 
 _as_metadata: Optional[Dict[str, Any]] = None
 _as_metadata_at = 0.0
@@ -40,7 +46,7 @@ def _protected_resource(resource: str) -> Dict[str, Any]:
         "resource": resource,
         "authorization_servers": [settings.oauth_authorization_server.rstrip("/")],
         "bearer_methods_supported": ["header"],
-        "scopes_supported": SCOPES,
+        "scopes_supported": OAUTH_SCOPES,
         "resource_name": "ProcLogic public procurement API",
         "resource_documentation": "https://github.com/eludum/proclogic_api#agent-access",
     }

@@ -135,6 +135,8 @@ def test_protected_resource_metadata(client):
     body = client.get("/.well-known/oauth-protected-resource").json()
     assert body["resource"] == settings.public_api_base_url
     assert body["authorization_servers"] == [settings.oauth_authorization_server]
+    # Must be scopes the authorization server knows, or client logins fail.
+    assert body["scopes_supported"] == ["openid", "profile", "email"]
 
     mcp = client.get("/.well-known/oauth-protected-resource/mcp").json()
     assert mcp["resource"].endswith("/mcp")
