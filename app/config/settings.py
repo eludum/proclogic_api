@@ -82,9 +82,24 @@ class Settings(BaseSettings):
     # Shown by GET /billing/plans so an agent can pick a plan without scraping
     # the marketing site.
     billing_plan_descriptions: Dict[str, str] = {
-        "agent": "Pay per use: API requests, MCP tool calls and AI messages are metered.",
-        "starter": "Flat monthly plan for one user.",
-        "team": "Flat monthly plan for a team.",
+        "agent": (
+            "Pay per use, no base fee. Per month: first 1,000 API requests free, "
+            "then EUR 0.002 each; first 250 MCP tool calls free, then EUR 0.01 "
+            "each; first 25 AI answers free, then EUR 0.08 each. Excl. VAT."
+        ),
+        "managed": (
+            "Managed ProcLogic, EUR 79/month excl. VAT: unlimited users, the full "
+            "web app, and agent access (API, MCP, AI) included without metering."
+        ),
+        "managed_yearly": "Managed ProcLogic billed yearly, EUR 790/year excl. VAT.",
+    }
+    # Monthly agent usage a company without any plan gets for free on the
+    # managed service, mirroring the free tiers of the metered Stripe prices.
+    # Past it, agent credentials get 402 until the company checks out.
+    billing_free_allowance: Dict[str, int] = {
+        "api_request": 1000,
+        "mcp_tool_call": 250,
+        "ai_message": 25,
     }
     # Plans billed per use. Checkout for one of these turns on real-time meter
     # events for the company; any other plan is a flat subscription.

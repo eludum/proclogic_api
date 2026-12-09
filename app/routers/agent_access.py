@@ -458,6 +458,35 @@ def suspend_account(vat_number: str):
     return {"vat_number": vat, "status": "suspended", "revoked_api_keys": revoked}
 
 
+class SetPlanRequest(BaseModel):
+    plan: Optional[str] = Field(description="A plan from GET /billing/plans, or null for none")
+
+
+@agent_access_router.post(
+    "/provisioning/accounts/{vat_number}/plan",
+    dependencies=[Depends(require_admin_key)],
+)
+def set_account_plan(vat_number: str, request: SetPlanRequest):
+    """Admin: put a company on a plan by hand (e.g. Managed invoiced outside Stripe)."""
+    vat = _normalise_vat(vat_number)
+    if request.plan and request.plan not in settings.billing_plan_descriptions:
+        raise HTTPException(status_code=422, detail=f"Unknown plan {request.plan}")
+    with get_session() as session:
+        if crud_company.get_company_by_vat_number(vat_number=vat, session=session) is None:
+            raise HTTPException(status_code=404, detail="Company not found")
+        account = billing.get_or_create_account(session, vat)
+        account.plan = request.plan
+        account.billing_mode = (
+            "none"
+            if not request.plan
+            else "metered"
+            if request.plan in settings.billing_metered_plans
+            else "subscription"
+        )
+        session.commit()
+        return _billing_view(account)
+
+
 @agent_access_router.post(
     "/provisioning/accounts/{vat_number}/reinstate",
     dependencies=[Depends(require_admin_key)],

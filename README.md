@@ -229,6 +229,7 @@ The API will be available at:
 | `STRIPE_PLAN_PRICES` | JSON: plan → Stripe price ids, e.g. `{"agent":["price_base","price_metered"]}` | With billing | `{}` |
 | `STRIPE_METER_EVENTS` | JSON: metric → Stripe meter event name | No | `proclogic_api_request`, `proclogic_mcp_tool_call`, `proclogic_ai_message` |
 | `BILLING_METERED_PLANS` | JSON list of plans billed per use | No | `["agent"]` |
+| `BILLING_FREE_ALLOWANCE` | JSON: metric → free agent units per month for companies without a plan | No | `{"api_request":1000,"mcp_tool_call":250,"ai_message":25}` |
 
 Settings are declared in `app/config/settings.py` (pydantic-settings). Anything without a default is required at import time — the process fails fast on a missing value rather than erroring at first use.
 
@@ -373,6 +374,7 @@ token types on every endpoint and on `/mcp`:
 | `POST /provisioning/accounts` | `X-Admin-Key` | Create user (Clerk), company, billing account and first key in one call |
 | `GET /provisioning/accounts/{vat}` | `X-Admin-Key` | Status, keys, 30-day usage |
 | `POST /provisioning/accounts/{vat}/suspend` / `reinstate` | `X-Admin-Key` | Revoke all keys and block agent access / lift it |
+| `POST /provisioning/accounts/{vat}/plan` | `X-Admin-Key` | Put a company on a plan by hand (`managed`, `agent`, or `null`) |
 
 API key scopes: `read` (all GETs and MCP), `write` (everything that changes
 state, including starting a checkout) and `billing` (the Stripe billing portal).
@@ -411,6 +413,13 @@ The Stripe webhook now also handles checkouts started by `/billing/checkout`
 status changes. A company whose subscription is `canceled`, `unpaid` or that an
 admin suspended gets **402** on agent credentials; its people can still log in to
 the web app and fix billing there.
+
+A company with no plan gets `BILLING_FREE_ALLOWANCE` per calendar month (default
+1,000 API requests, 250 MCP tool calls, 25 AI answers), then 402 until it checks
+out. `/billing/*` and `/api-keys` stay reachable either way, so an agent can always
+pay. A Managed purchase on the marketing site is linked to the buyer's company
+(immediately if it exists, otherwise when onboarding creates it), and Managed
+includes agent use without metering.
 
 Managed-hosting setup in Stripe: create one meter per entry in
 `STRIPE_METER_EVENTS` (customer mapping `stripe_customer_id`, value key

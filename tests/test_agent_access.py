@@ -469,6 +469,51 @@ def test_cancelled_subscription_blocks_agents_not_humans(client, stripe_on):
         billing.update_status_by_subscription(session, "sub_c_" + vat, "canceled")
 
     key = {"Authorization": f"Bearer {body['api_key']['secret']}"}
-    assert client.get("/billing/account", headers=key).status_code == 402
+    assert client.get("/kanban/board", headers=key).status_code == 402
+    # Billing stays reachable so the agent can resume the plan.
+    assert client.get("/billing/account", headers=key).status_code == 200
     human = {"Authorization": f"Bearer {token}"}
-    assert client.get("/billing/account", headers=human).status_code == 200
+    assert client.get("/kanban/board", headers=human).status_code != 402
+
+
+def test_free_allowance_then_402_but_billing_reachable(client, stripe_on, monkeypatch):
+    monkeypatch.setattr(
+        settings, "billing_free_allowance", {"api_request": 3, "mcp_tool_call": 250, "ai_message": 25}
+    )
+    token, _, _ = make_user("oauthjwt")
+    body = signup(client, token).json()
+    vat = body["vat_number"]
+    key = {"Authorization": f"Bearer {body['api_key']['secret']}"}
+
+    for _ in range(3):
+        assert client.get("/kanban/board", headers=key).status_code != 402
+    assert wait_for(lambda: len(usage(vat, "api_request")) >= 3)
+
+    blocked = client.get("/kanban/board", headers=key)
+    assert blocked.status_code == 402
+    assert "allowance" in blocked.json()["detail"]
+    # The way out stays open.
+    assert client.get("/billing/account", headers=key).status_code == 200
+    assert client.post("/billing/checkout", json={"plan": "agent"}, headers=key).status_code == 200
+
+
+def test_admin_plan_lifts_allowance(client, stripe_on, monkeypatch):
+    monkeypatch.setattr(
+        settings, "billing_free_allowance", {"api_request": 1, "mcp_tool_call": 250, "ai_message": 25}
+    )
+    token, _, _ = make_user("oauthjwt")
+    body = signup(client, token).json()
+    vat = body["vat_number"]
+    key = {"Authorization": f"Bearer {body['api_key']['secret']}"}
+    client.get("/kanban/board", headers=key)
+    assert wait_for(lambda: usage(vat, "api_request"))
+    assert client.get("/kanban/board", headers=key).status_code == 402
+
+    plan = client.post(
+        f"/provisioning/accounts/{vat}/plan",
+        json={"plan": "managed"},
+        headers={"X-Admin-Key": ADMIN_KEY},
+    )
+    assert plan.status_code == 200, plan.text
+    assert plan.json()["mode"] == "subscription"
+    assert client.get("/kanban/board", headers=key).status_code != 402

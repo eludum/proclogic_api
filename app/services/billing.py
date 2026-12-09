@@ -90,13 +90,45 @@ def ensure_stripe_customer(
     return customer.id
 
 
-def agent_access_blocked(company_vat_number: Optional[str]) -> bool:
-    """True when the company's billing status should refuse agent credentials."""
+def _month_start() -> datetime:
+    now = datetime.now(timezone.utc)
+    return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def agent_access_blocked(
+    company_vat_number: Optional[str], *, allow_billing: bool = False
+) -> Optional[str]:
+    """Why agent credentials should be refused right now, or None.
+
+    Two reasons on the managed service: the paid plan lapsed (or an admin
+    suspended the account), or the company has no plan and has used up this
+    month's free allowance. allow_billing lets the /billing endpoints through
+    either way, so an agent can always reach checkout to fix it.
+    """
     if not billing_active() or not company_vat_number:
-        return False
+        return None
     with get_session() as session:
         account = session.get(BillingAccount, company_vat_number)
-        return account is not None and account.status in BLOCKING_STATUSES
+        if account is not None and account.status in BLOCKING_STATUSES:
+            return None if allow_billing else "inactive"
+        if allow_billing:
+            return None
+        if account is not None and account.billing_mode in ("metered", "subscription"):
+            return None
+        used = dict(
+            session.execute(
+                select(UsageEvent.metric, func.sum(UsageEvent.quantity))
+                .where(
+                    UsageEvent.company_vat_number == company_vat_number,
+                    UsageEvent.created_at >= _month_start(),
+                )
+                .group_by(UsageEvent.metric)
+            ).all()
+        )
+    for metric, allowance in settings.billing_free_allowance.items():
+        if int(used.get(metric) or 0) >= allowance:
+            return "allowance"
+    return None
 
 
 # --- Usage events ------------------------------------------------------------

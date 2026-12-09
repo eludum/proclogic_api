@@ -384,7 +384,9 @@ def required_scope(request: Request) -> str:
     return "write"
 
 
-async def finish_agent_auth(auth_user: AuthUser, scope: str) -> AuthUser:
+async def finish_agent_auth(
+    auth_user: AuthUser, scope: str, allow_billing: bool = False
+) -> AuthUser:
     """Scope check, company resolution, billing gate and metering for agents.
 
     Human sessions skip all of it: the web app is not metered per request.
@@ -406,13 +408,23 @@ async def finish_agent_auth(auth_user: AuthUser, scope: str) -> AuthUser:
 
     from app.services import billing
 
-    if await asyncio.to_thread(
-        billing.agent_access_blocked, auth_user.company_vat_number
-    ):
+    reason = await asyncio.to_thread(
+        billing.agent_access_blocked,
+        auth_user.company_vat_number,
+        allow_billing=allow_billing,
+    )
+    if reason == "inactive":
         raise HTTPException(
             status_code=402,
             detail="Billing for this account is not active. "
             "POST /billing/checkout to resume, or open the billing portal.",
+        )
+    if reason == "allowance":
+        raise HTTPException(
+            status_code=402,
+            detail="This month's free agent allowance is used up. "
+            "GET /billing/plans, then POST /billing/checkout with plan 'agent' "
+            "(pay per use) or 'managed'.",
         )
     return auth_user
 
@@ -426,7 +438,13 @@ async def get_auth_user(
         raise unauthorized("Authentication required", error=None)
 
     auth_user = await authenticate_token(credentials.credentials)
-    auth_user = await finish_agent_auth(auth_user, required_scope(request))
+    auth_user = await finish_agent_auth(
+        auth_user,
+        required_scope(request),
+        # Billing and key management stay reachable past the free allowance,
+        # or an agent that ran out could never pay.
+        allow_billing=request.url.path.startswith(("/billing", "/api-keys")),
+    )
 
     if auth_user.is_agent:
         from app.services import billing
