@@ -5,8 +5,11 @@ Claude Desktop, another service -- can query the procurement database with the
 same tools Procy uses.
 
 Authentication is not optional. api.proclogic.be is on the public internet and
-these tools read a database, so every request must carry the same Clerk bearer
-token the REST API requires. The verified identity becomes the ToolContext that
+these tools read a database, so every request must carry a credential the REST
+API accepts: a Clerk session token, an OAuth access token, or an API key. An
+unauthenticated request gets a 401 whose WWW-Authenticate header points at
+/.well-known/oauth-protected-resource/mcp, which is how an MCP client discovers
+where to send the user to log in. The verified identity becomes the ToolContext that
 tenant-scoped tools filter on, which is why it is derived from the token and
 attached to the ASGI scope rather than taken from anything a caller sends.
 """
@@ -86,6 +89,17 @@ def _build_server():
             ctx.company_vat,
         )
         payload = await call_tool_as_text(params.name, params.arguments or {}, ctx)
+        if ctx.is_agent:
+            from app.services.billing import record_usage
+
+            record_usage(
+                company_vat_number=ctx.company_vat,
+                metric="mcp_tool_call",
+                user_id=ctx.user_id,
+                api_key_id=ctx.api_key_id,
+                oauth_client_id=ctx.oauth_client_id,
+                details={"tool": params.name},
+            )
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=payload)]
         )
@@ -105,10 +119,15 @@ def _build_server():
 
 
 async def _authenticate(scope) -> Optional[ToolContext]:
-    """Verify the bearer token on an ASGI request. None means reject."""
-    from fastapi.security import HTTPAuthorizationCredentials
+    """Verify the bearer token on an ASGI request. None means reject.
 
-    from app.util.clerk import get_auth_user
+    Accepts every credential the REST API accepts: the web app's session JWT,
+    an OAuth access token (how Claude, ChatGPT and other MCP clients connect
+    after the user consents) and a ProcLogic API key (headless agents).
+    """
+    import dataclasses
+
+    from app.util.clerk import authenticate_token, finish_agent_auth
 
     headers = {
         key.decode("latin-1").lower(): value.decode("latin-1")
@@ -124,25 +143,39 @@ async def _authenticate(scope) -> Optional[ToolContext]:
         return None
 
     try:
-        auth_user = await get_auth_user(
-            HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
-        )
+        auth_user = await authenticate_token(token)
+        # Every tool only reads, so "read" is the scope an MCP session needs.
+        auth_user = await finish_agent_auth(auth_user, "read")
     except Exception as exc:
         logger.info("MCP authentication rejected: %s", exc)
         return None
 
-    return await build_context_async(auth_user.user_id, auth_user.email)
+    ctx = await build_context_async(auth_user.user_id, auth_user.email)
+    return dataclasses.replace(
+        ctx,
+        auth_method=auth_user.auth_method,
+        api_key_id=auth_user.api_key_id,
+        oauth_client_id=auth_user.oauth_client_id,
+    )
 
 
 async def _send_unauthorized(send) -> None:
-    body = b'{"error":"Authentication required. Send a Clerk bearer token."}'
+    from app.util.clerk import www_authenticate
+
+    body = (
+        b'{"error":"Authentication required. Connect with OAuth (see the '
+        b'WWW-Authenticate header) or send a ProcLogic API key as a bearer token."}'
+    )
     await send(
         {
             "type": "http.response.start",
             "status": 401,
             "headers": [
                 (b"content-type", b"application/json"),
-                (b"www-authenticate", b"Bearer"),
+                (
+                    b"www-authenticate",
+                    www_authenticate(None, MOUNT_PATH).encode("latin-1"),
+                ),
                 (b"content-length", str(len(body)).encode()),
             ],
         }

@@ -14,6 +14,8 @@ from app.config.settings import settings
 from app.mcp.server import MOUNT_PATH as MCP_MOUNT_PATH
 from app.mcp.server import build_asgi_app as build_mcp_app
 from app.mcp.server import mcp_lifespan
+from app.routers.agent_access import agent_access_router
+from app.routers.billing import billing_router
 from app.routers.company import companies_router
 from app.routers.conversations import conversations_router
 from app.routers.health import health_router
@@ -23,6 +25,7 @@ from app.routers.publication_contracts import contracts_router
 from app.routers.publications import publications_router
 from app.routers.stripe import stripe_router
 from app.routers.users import users_router
+from app.routers.wellknown import wellknown_router
 from app.routers.email import email_tracking_router
 from app.util.alembic_runner import run_migration
 from app.util.pubproc import (
@@ -144,6 +147,11 @@ async def lifespan(app: FastAPI):
                     background_tasks.append(asyncio.create_task(fetch_pubproc_data()))
                     background_tasks.append(asyncio.create_task(update_pubproc_data()))
                     background_tasks.append(asyncio.create_task(gather_notifications()))
+                    # Retries Stripe meter events the API pods could not report.
+                    # Only here: one scraper pod means one retrier.
+                    from app.services.billing import flush_loop
+
+                    background_tasks.append(asyncio.create_task(flush_loop()))
 
                     # Yield control back to the application
                     yield
@@ -184,6 +192,10 @@ proclogic.include_router(notifications_router)
 proclogic.include_router(kanban_router)
 proclogic.include_router(stripe_router)
 proclogic.include_router(email_tracking_router)
+# Agent access: OAuth discovery, API keys, provisioning, metered billing.
+proclogic.include_router(wellknown_router)
+proclogic.include_router(agent_access_router)
+proclogic.include_router(billing_router)
 
 # The MCP server, exposing the procurement database as tools for any MCP client.
 # Its ASGI app authenticates every request with the same Clerk bearer token the

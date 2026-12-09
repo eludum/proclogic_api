@@ -121,6 +121,12 @@ async def create_company(
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
 
+        from app.routers.stripe import attach_pending_managed_plan
+
+        await asyncio.to_thread(
+            attach_pending_managed_plan, auth_user.user_id, created_company.vat_number
+        )
+
         return await convert_company_to_schema(created_company)
 
 

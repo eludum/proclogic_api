@@ -29,6 +29,7 @@ ProcLogic API is the backend service powering the ProcLogic platform. It provide
 - **Notifications**: In-app notifications plus email delivery over Mailtrap SMTP
 - **Company Profiles**: Company/VAT records, team invites, and website scraping (httpx + BeautifulSoup, summarised by OpenAI) used to pre-fill onboarding and build recommendations
 - **User Authentication**: Secure JWT-based auth via Clerk (JWKS validated, cache pre-warmed at startup)
+- **Agent access**: OAuth 2.1 discovery for MCP clients and agents, API keys, an account provisioning API (self-service or admin key) and usage metering with optional real-time Stripe billing — see [Agent access](#agent-access)
 - **Subscription Management**: Stripe webhooks for payment and subscription state
 - **Document Handling**: Streamed download and extraction of tender document archives
 - **Caching**: Redis-based caching for search results and document sets
@@ -42,7 +43,7 @@ ProcLogic API is the backend service powering the ProcLogic platform. It provide
 - Redis server
 - Clerk account (for authentication)
 - OpenAI API key (for AI features)
-- Stripe account (for payments)
+- Stripe account (optional; only for paid plans and metered billing)
 
 ## Getting Started
 
@@ -204,8 +205,8 @@ The API will be available at:
 | `PUBPROC_TOKEN_URL` | OAuth2 token endpoint for the procurement API | Yes | - |
 | `PUBPROC_CLIENT_ID` | OAuth client ID for procurement system (obtain from BOSA) | Yes | - |
 | `PUBPROC_CLIENT_SECRET` | OAuth client secret (obtain from BOSA) | Yes | - |
-| `STRIPE_SECRET_KEY` | Stripe secret key for payments | Yes | - |
-| `STRIPE_WEBHOOK_SECRET` | Stripe webhook signature secret | Yes | - |
+| `STRIPE_SECRET_KEY` | Stripe secret key for payments | No | - |
+| `STRIPE_WEBHOOK_SECRET` | Stripe webhook signature secret | No | - |
 | `REDIS_HOST` | Redis server hostname | No | `proclogic-redis` |
 | `REDIS_PORT` | Redis server port | No | `6379` |
 | `REDIS_DB` | Redis database index | No | `0` |
@@ -219,6 +220,16 @@ The API will be available at:
 | `MCP_SQL_TOOL_ENABLED` | Offer the read-only SQL tool (also needs `POSTGRES_RO_CON_URL`) | No | `true` |
 | `POSTGRES_RO_CON_URL` | Connection string for a **read-only** role. Without it the SQL tool is not registered at all | No | - |
 | `FRONTEND_BASE_URL` | Used to build the links Procy cites | No | `https://app.proclogic.be` |
+| `PUBLIC_API_BASE_URL` | Public URL of this API; the OAuth resource identifier | No | `https://api.proclogic.be` |
+| `OAUTH_AUTHORIZATION_SERVER` | Authorization server advertised to OAuth clients | No | `https://clerk.proclogic.be` |
+| `OAUTH_AUDIENCE` | If set, JWT OAuth access tokens must carry this audience | No | - |
+| `PROVISIONING_ADMIN_KEY` | Enables the admin provisioning endpoints (`X-Admin-Key`) | No | - (disabled) |
+| `API_KEY_MAX_PER_COMPANY` | Active API keys allowed per company | No | `25` |
+| `BILLING_ENABLED` | Turn on checkout, the billing portal and Stripe meter events | No | `false` |
+| `STRIPE_PLAN_PRICES` | JSON: plan → Stripe price ids, e.g. `{"agent":["price_base","price_metered"]}` | With billing | `{}` |
+| `STRIPE_METER_EVENTS` | JSON: metric → Stripe meter event name | No | `proclogic_api_request`, `proclogic_mcp_tool_call`, `proclogic_ai_message` |
+| `BILLING_METERED_PLANS` | JSON list of plans billed per use | No | `["agent"]` |
+| `BILLING_FREE_ALLOWANCE` | JSON: metric → free agent units per month for companies without a plan | No | `{"api_request":1000,"mcp_tool_call":250,"ai_message":25}` |
 
 Settings are declared in `app/config/settings.py` (pydantic-settings). Anything without a default is required at import time — the process fails fast on a missing value rather than erroring at first use.
 
@@ -272,7 +283,7 @@ With `DEBUG_MODE=true` and the server running, visit:
 
 ### Main API Endpoints
 
-All endpoints require a Clerk bearer token except `/health`, the Stripe webhook, and the `free` publication endpoints.
+All endpoints require a bearer token (Clerk session, OAuth access token or API key) except `/health`, the Stripe webhook, the `/.well-known/*` discovery documents, `GET /billing/plans` and the `free` publication endpoints.
 
 **Health**
 - `GET /health` - Health check endpoint (also used by the k8s probes and Blackbox)
@@ -320,6 +331,113 @@ All endpoints require a Clerk bearer token except `/health`, the Stripe webhook,
 
 **Billing**
 - `POST /stripe/webhook` - Stripe subscription/payment webhook
+
+## Agent access
+
+ProcLogic is built to be used by AI agents as well as people: an agent can find
+the API, get the user's consent, create the account, receive a credential it
+keeps, and pay for what it uses, without anyone filling in a form.
+
+Everything below works on a self-hosted instance. Billing stays local (usage is
+recorded and readable, nothing is sent to Stripe) unless `BILLING_ENABLED=true`.
+
+### 1. Discovery and OAuth
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /.well-known/oauth-protected-resource` | RFC 9728 metadata for the REST API |
+| `GET /.well-known/oauth-protected-resource/mcp` | The same, for the `/mcp` resource |
+| `GET /.well-known/oauth-authorization-server` | Mirror of the authorization server's RFC 8414 document |
+| `GET /.well-known/agent.json` | One-page summary: auth, provisioning, billing, MCP URL |
+
+Every 401 carries `WWW-Authenticate: Bearer resource_metadata="…"`, which is how
+an MCP client (Claude, ChatGPT, Cursor, …) that has never seen ProcLogic finds
+the authorization server, registers itself (dynamic client registration) and
+sends the user through login and consent.
+
+The authorization server is Clerk. On the Clerk instance, enable **OAuth
+applications** and **dynamic client registration**. The API then accepts three
+token types on every endpoint and on `/mcp`:
+
+| Token | Looks like | Verified by |
+|---|---|---|
+| Web app session | JWT | Clerk JWKS (unchanged) |
+| OAuth access token | JWT (`typ: at+jwt` / `client_id` claim) or opaque `oat_…` | Clerk JWKS, or Clerk's token verification API (cached 60 s) |
+| ProcLogic API key | `plk_…` | SHA-256 lookup in `api_keys` |
+
+### 2. Credentials and provisioning
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `POST /provisioning/signup` | OAuth token or session | Create the caller's company and a first API key. Idempotent for the same user and VAT number |
+| `GET/POST /api-keys`, `DELETE /api-keys/{id}` | OAuth token or session | Manage keys. An API key can never create keys |
+| `POST /provisioning/accounts` | `X-Admin-Key` | Create user (Clerk), company, billing account and first key in one call |
+| `GET /provisioning/accounts/{vat}` | `X-Admin-Key` | Status, keys, 30-day usage |
+| `POST /provisioning/accounts/{vat}/suspend` / `reinstate` | `X-Admin-Key` | Revoke all keys and block agent access / lift it |
+| `POST /provisioning/accounts/{vat}/plan` | `X-Admin-Key` | Put a company on a plan by hand (`managed`, `agent`, or `null`) |
+
+API key scopes: `read` (all GETs and MCP), `write` (everything that changes
+state, including starting a checkout) and `billing` (the Stripe billing portal).
+Default is `read` + `write`. Only the hash is stored; the secret is shown once.
+
+A VAT number that already exists can never be claimed through provisioning; the
+existing company has to invite the new user (`POST /users/invite`).
+
+### 3. Usage metering and billing
+
+Agent traffic (OAuth tokens and API keys, never the web app's own session) is
+recorded in `usage_events`:
+
+| Metric | When |
+|---|---|
+| `api_request` | each authenticated REST request by an agent |
+| `mcp_tool_call` | each tool call on `/mcp` by an agent |
+| `ai_message` | each Procy answer to an agent (REST or websocket) |
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /billing/plans` | Public: plans and which are metered |
+| `GET /billing/account` | Plan, mode and status for the caller's company |
+| `GET /billing/usage?days=30&include_events=true` | Totals and recent events |
+| `POST /billing/checkout` | Returns a Stripe Checkout URL for a human to complete |
+| `POST /billing/portal` | Stripe billing portal URL (`billing` scope) |
+
+With `BILLING_ENABLED=true`, events of companies on a metered plan are sent to
+Stripe as **Billing meter events in real time**, from a background task so the
+request never waits on Stripe. The event id is the meter event `identifier`, so
+retries are deduplicated by Stripe; anything Stripe did not accept is retried by
+the scraper pod every `BILLING_FLUSH_INTERVAL_SECONDS`.
+
+The Stripe webhook now also handles checkouts started by `/billing/checkout`
+(it records customer, subscription and plan) and `customer.subscription.*`
+status changes. A company whose subscription is `canceled`, `unpaid` or that an
+admin suspended gets **402** on agent credentials; its people can still log in to
+the web app and fix billing there.
+
+A company with no plan gets `BILLING_FREE_ALLOWANCE` per calendar month (default
+1,000 API requests, 250 MCP tool calls, 25 AI answers), then 402 until it checks
+out. `/billing/*` and `/api-keys` stay reachable either way, so an agent can always
+pay. A Managed purchase on the marketing site is linked to the buyer's company
+(immediately if it exists, otherwise when onboarding creates it), and Managed
+includes agent use without metering.
+
+Managed-hosting setup in Stripe: create one meter per entry in
+`STRIPE_METER_EVENTS` (customer mapping `stripe_customer_id`, value key
+`value`, aggregation sum), a metered price on each, and list the price ids per
+plan in `STRIPE_PLAN_PRICES`. Add the `customer.subscription.updated`,
+`.deleted`, `.paused` and `.resumed` events to the webhook endpoint.
+
+### Tests
+
+```bash
+createdb proclogic_test
+OPENAI_API_KEY=x PUBPROC_CLIENT_ID=x PUBPROC_CLIENT_SECRET=x \
+PUBPROC_SERVER=http://x PUBPROC_TOKEN_URL=http://x CLERK_SECRET_KEY=x \
+POSTGRES_CON_URL=postgresql://localhost/proclogic_test LOG_HEARTBEAT_SECONDS=0 \
+pytest tests/
+```
+
+Clerk, Stripe and OpenAI are faked; PostgreSQL is real.
 
 ## AI database access (MCP)
 
@@ -397,7 +515,8 @@ section degrades to its previous behaviour rather than to an empty state.
 
 `/mcp` is on the public internet and reads a database, so:
 
-- Every request must carry the same Clerk bearer token the REST API requires.
+- Every request must carry a credential the REST API accepts (Clerk session,
+  OAuth access token or API key; see [Agent access](#agent-access)).
   The verified identity becomes the `ToolContext` that tenant-scoped tools filter
   on — it is never taken from anything the model produced.
 - `run_sql_readonly` runs **only** against `POSTGRES_RO_CON_URL`. Grant that role

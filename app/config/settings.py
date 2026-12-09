@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import Dict, List, Optional
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -43,8 +43,71 @@ class Settings(BaseSettings):
     pubproc_server: str
     pubproc_token_url: str
 
-    stripe_secret_key: str
-    stripe_webhook_secret: str
+    # Optional: a self-hosted instance runs fine without Stripe. Billing features
+    # (checkout, metering, portal) answer 404 until billing_enabled is set.
+    stripe_secret_key: str = ""
+    stripe_webhook_secret: str = ""
+
+    # --- Agent access: OAuth, API keys, provisioning, metered billing --------
+    # Public base URL of this API. Used as the OAuth "resource" identifier and
+    # to build absolute links in discovery documents.
+    public_api_base_url: str = "https://api.proclogic.be"
+    # The OAuth 2.1 authorization server MCP clients and agents are sent to.
+    # Clerk acts as one when OAuth applications + dynamic client registration
+    # are enabled on the instance. Any RFC 8414 server works if its access
+    # tokens are Clerk-verifiable or JWTs signed by clerk_jwks_url.
+    oauth_authorization_server: str = "https://clerk.proclogic.be"
+    # When set, JWT OAuth access tokens must list this audience. Session JWTs
+    # (the web app's own tokens) carry no audience and are unaffected.
+    oauth_audience: str = ""
+    # Shared secret for the admin side of the provisioning API (partners,
+    # resellers, our own onboarding scripts). Empty disables those endpoints.
+    provisioning_admin_key: str = ""
+    # Upper bound on keys per company, so a looping agent cannot mint forever.
+    api_key_max_per_company: int = 25
+
+    # Managed-hosting billing. Off by default: the open-source build records
+    # usage locally (so you can see it) but never talks to Stripe.
+    billing_enabled: bool = False
+    # Stripe Billing meter event names, per usage metric. A metric without an
+    # entry is recorded locally but not reported.
+    stripe_meter_events: Dict[str, str] = {
+        "api_request": "proclogic_api_request",
+        "mcp_tool_call": "proclogic_mcp_tool_call",
+        "ai_message": "proclogic_ai_message",
+    }
+    # Plan name -> Stripe price ids for checkout. Metered prices are added
+    # without a quantity. Example: {"agent": ["price_base", "price_per_call"]}
+    stripe_plan_prices: Dict[str, List[str]] = {}
+    # Shown by GET /billing/plans so an agent can pick a plan without scraping
+    # the marketing site.
+    billing_plan_descriptions: Dict[str, str] = {
+        "agent": (
+            "Pay per use, no base fee. Per month: first 1,000 API requests free, "
+            "then EUR 0.002 each; first 250 MCP tool calls free, then EUR 0.01 "
+            "each; first 25 AI answers free, then EUR 0.08 each. Excl. VAT."
+        ),
+        "managed": (
+            "Managed ProcLogic, EUR 79/month excl. VAT: unlimited users, the full "
+            "web app, and agent access (API, MCP, AI) included without metering."
+        ),
+        "managed_yearly": "Managed ProcLogic billed yearly, EUR 790/year excl. VAT.",
+    }
+    # Monthly agent usage a company without any plan gets for free on the
+    # managed service, mirroring the free tiers of the metered Stripe prices.
+    # Past it, agent credentials get 402 until the company checks out.
+    billing_free_allowance: Dict[str, int] = {
+        "api_request": 1000,
+        "mcp_tool_call": 250,
+        "ai_message": 25,
+    }
+    # Plans billed per use. Checkout for one of these turns on real-time meter
+    # events for the company; any other plan is a flat subscription.
+    billing_metered_plans: List[str] = ["agent"]
+    billing_success_url: str = "https://app.proclogic.be/settings/billing?checkout=success"
+    billing_cancel_url: str = "https://app.proclogic.be/settings/billing?checkout=cancel"
+    # How often the scraper retries meter events Stripe did not accept.
+    billing_flush_interval_seconds: int = 60
 
     mailtrap_token: str = ""
 

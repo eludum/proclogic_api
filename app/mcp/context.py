@@ -23,6 +23,15 @@ class ToolContext:
     email: Optional[str] = None
     company_vat: Optional[str] = None
     company_name: Optional[str] = None
+    # How the caller authenticated. Agents (OAuth clients, API keys) are
+    # metered per tool call; the web app's own session is not.
+    auth_method: str = "session"
+    api_key_id: Optional[str] = None
+    oauth_client_id: Optional[str] = None
+
+    @property
+    def is_agent(self) -> bool:
+        return self.auth_method != "session"
 
     @property
     def is_authenticated(self) -> bool:

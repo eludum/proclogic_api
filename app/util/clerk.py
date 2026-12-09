@@ -1,5 +1,7 @@
-from typing import Optional
-from fastapi import HTTPException, Depends
+import asyncio
+import hashlib
+from typing import List, Optional
+from fastapi import HTTPException, Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import jwt, jwk
 from jose.exceptions import JWTError
@@ -12,7 +14,37 @@ from contextlib import contextmanager
 from app.config.settings import settings
 
 
-security = HTTPBearer()
+# auto_error=False: a missing header must be a 401 carrying the OAuth discovery
+# hint (below), not FastAPI's bare 403.
+security = HTTPBearer(auto_error=False)
+
+PROTECTED_RESOURCE_METADATA_PATH = "/.well-known/oauth-protected-resource"
+
+
+def www_authenticate(error: Optional[str] = None, resource_path: str = "") -> str:
+    """RFC 6750 / RFC 9728 challenge pointing clients at our OAuth metadata.
+
+    This header is how an MCP client or agent that has never heard of us finds
+    out where to log in: it follows resource_metadata to the protected resource
+    document, which names the authorization server.
+    """
+    url = (
+        settings.public_api_base_url.rstrip("/")
+        + PROTECTED_RESOURCE_METADATA_PATH
+        + resource_path
+    )
+    value = f'Bearer resource_metadata="{url}"'
+    if error:
+        value += f', error="{error}"'
+    return value
+
+
+def unauthorized(detail: str, error: Optional[str] = "invalid_token") -> HTTPException:
+    return HTTPException(
+        status_code=401,
+        detail=detail,
+        headers={"WWW-Authenticate": www_authenticate(error)},
+    )
 
 # JWKS cache
 _jwks_cache = None
@@ -21,6 +53,22 @@ _jwks_cache = None
 class AuthUser(BaseModel):
     user_id: str
     email: Optional[str] = None
+    # "session" (the web app's Clerk session JWT), "oauth" (an OAuth access
+    # token issued to a third-party client) or "api_key".
+    auth_method: str = "session"
+    # None means unrestricted (a human session). Agents carry explicit scopes.
+    scopes: Optional[List[str]] = None
+    api_key_id: Optional[str] = None
+    oauth_client_id: Optional[str] = None
+    # Known up front for API keys; resolved from the email for OAuth callers.
+    company_vat_number: Optional[str] = None
+
+    @property
+    def is_agent(self) -> bool:
+        return self.auth_method != "session"
+
+    def has_scope(self, scope: str) -> bool:
+        return self.scopes is None or scope in self.scopes
 
 
 async def warm_jwks_cache():
@@ -67,7 +115,7 @@ def get_public_key(kid):
     # The kid comes out of the caller's own token, so an unknown one is a bad
     # request, not a server fault — WARNING, never ERROR (see decode_token).
     logging.warning(f"No key found for kid: {kid}")
-    raise HTTPException(status_code=401, detail="Invalid token")
+    raise unauthorized("Invalid token")
 
 
 def decode_token(token: str):
@@ -86,7 +134,7 @@ def decode_token(token: str):
         kid = headers.get("kid")
         if not kid:
             logging.warning("No kid found in token headers")
-            raise HTTPException(status_code=401, detail="Invalid token format")
+            raise unauthorized("Invalid token format")
 
         # Get the public key
         public_key = get_public_key(kid)
@@ -107,14 +155,12 @@ def decode_token(token: str):
         # Includes ExpiredSignatureError, which is the ordinary case: the token
         # aged out and the client will refresh.
         logging.warning(f"JWT Error: {str(e)}")
-        raise HTTPException(
-            status_code=401, detail=f"Token verification failed: {str(e)}"
-        )
+        raise unauthorized(f"Token verification failed: {str(e)}")
     except Exception as e:
         # Genuinely unexpected — a malformed JWKS payload, a crypto backend
         # fault. That one is ours, so it stays at ERROR and still pages.
         logging.error(f"Unexpected error: {str(e)}")
-        raise HTTPException(status_code=401, detail="Authentication failed")
+        raise unauthorized("Authentication failed")
 
 
 @contextmanager
@@ -124,33 +170,49 @@ def get_clerk_client():
         yield clerk
 
 
-async def get_auth_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """Authenticate the user and return their user information with Redis caching"""
+# --- Token types ------------------------------------------------------------
+#
+# Three kinds of bearer token reach this API, and all of them end up as the
+# same AuthUser, so every router, the MCP server and Procy work unchanged:
+#
+#   plk_...   our own API key (app/util/api_keys.py), for headless agents
+#   oat_...   a Clerk opaque OAuth access token, verified against Clerk's API
+#   eyJ...    a JWT: either the web app's session token, or a Clerk OAuth
+#             access token in JWT form (typ "at+jwt" / has a client_id claim)
+
+OPAQUE_OAUTH_PREFIX = "oat_"
+OAUTH_VERIFY_CACHE_SECONDS = 60
+
+
+def _cache_get(key: str):
     from app.config.redis_manager import get_redis_client
     import pickle
 
-    token = credentials.credentials
-    payload = decode_token(token)
+    try:
+        cached = get_redis_client().get(key)
+        return pickle.loads(cached) if cached else None
+    except Exception as e:
+        logging.warning(f"Redis cache read failed for {key}: {str(e)}")
+        return None
 
-    # Extract user ID from the token payload
-    user_id = payload.get("sub")
-    if not user_id:
-        logging.error("No user ID found in token payload")
-        raise HTTPException(status_code=401, detail="User ID not found in token")
 
-    # Try to get from Redis cache first
-    redis_client = get_redis_client()
-    cache_key = f"clerk:user:{user_id}"
+def _cache_set(key: str, value, ttl: int) -> None:
+    from app.config.redis_manager import get_redis_client
+    import pickle
 
     try:
-        cached_user = redis_client.get(cache_key)
-        if cached_user:
-            user_data = pickle.loads(cached_user)
-            return AuthUser(**user_data)
+        get_redis_client().set(key, pickle.dumps(value), ex=ttl)
     except Exception as e:
-        logging.warning(f"Redis cache read failed for user {user_id}: {str(e)}")
+        logging.warning(f"Redis cache write failed for {key}: {str(e)}")
 
-    # Cache miss - fetch from Clerk
+
+def _user_email(user_id: str) -> str:
+    """Primary email of a Clerk user, cached for an hour."""
+    cache_key = f"clerk:user:{user_id}"
+    cached = _cache_get(cache_key)
+    if cached and cached.get("email"):
+        return cached["email"]
+
     try:
         with get_clerk_client() as clerk:
             user = clerk.users.get(user_id=user_id)
@@ -158,7 +220,6 @@ async def get_auth_user(credentials: HTTPAuthorizationCredentials = Depends(secu
                 logging.error(f"User not found in Clerk: {user_id}")
                 raise HTTPException(status_code=404, detail="User not found")
 
-            # Get primary email
             email = None
             if user.email_addresses and len(user.email_addresses) > 0:
                 for email_obj in user.email_addresses:
@@ -168,29 +229,227 @@ async def get_auth_user(credentials: HTTPAuthorizationCredentials = Depends(secu
                 if not email and user.email_addresses:
                     # Fallback to first email if no primary is marked
                     email = user.email_addresses[0].email_address
-
-            # Ensure we have an email
-            if not email:
-                logging.error(f"No email found for user: {user_id}")
-                raise HTTPException(status_code=400, detail="User email not available")
-
-            # Cache the result for 1 hour (3600 seconds)
-            auth_user = AuthUser(user_id=user_id, email=email)
-            try:
-                redis_client.set(
-                    cache_key,
-                    pickle.dumps({"user_id": user_id, "email": email}),
-                    ex=3600
-                )
-            except Exception as e:
-                logging.warning(f"Redis cache write failed for user {user_id}: {str(e)}")
-
-            return auth_user
-
     except HTTPException:
-        # Re-raise HTTP exceptions
         raise
     except Exception as e:
         logging.error(f"Error retrieving user data from Clerk: {str(e)}")
         # Don't return a user without an email
         raise HTTPException(status_code=500, detail="Failed to retrieve user email")
+
+    if not email:
+        logging.error(f"No email found for user: {user_id}")
+        raise HTTPException(status_code=400, detail="User email not available")
+
+    _cache_set(cache_key, {"user_id": user_id, "email": email}, 3600)
+    return email
+
+
+def _is_oauth_jwt(token: str, payload: dict) -> bool:
+    try:
+        typ = (jwt.get_unverified_headers(token).get("typ") or "").lower()
+    except JWTError:
+        typ = ""
+    return typ in ("at+jwt", "application/at+jwt") or "client_id" in payload
+
+
+def _scopes_from_claim(value) -> List[str]:
+    if isinstance(value, str):
+        return [s for s in value.split() if s]
+    if isinstance(value, list):
+        return [str(s) for s in value]
+    return []
+
+
+def _check_audience(aud) -> None:
+    if not settings.oauth_audience:
+        return
+    audiences = aud if isinstance(aud, list) else [aud] if aud else []
+    if settings.oauth_audience not in audiences:
+        logging.warning("OAuth token rejected: audience %s", audiences)
+        raise unauthorized("Token audience does not match this API")
+
+
+def _verify_opaque_oauth(token: str) -> dict:
+    """Ask Clerk whether an opaque OAuth access token is live."""
+    cache_key = "clerk:oat:" + hashlib.sha256(token.encode()).hexdigest()
+    cached = _cache_get(cache_key)
+    if cached:
+        return cached
+
+    try:
+        with get_clerk_client() as clerk:
+            result = clerk.oauth_access_tokens.verify(access_token=token)
+    except Exception as e:
+        # Clerk answers a dead token with a 4xx, which the SDK raises.
+        logging.warning(f"OAuth token rejected by Clerk: {str(e)}")
+        raise unauthorized("OAuth access token is not valid")
+
+    data = result.model_dump() if hasattr(result, "model_dump") else dict(result)
+    if data.get("revoked") or data.get("expired") or not data.get("subject"):
+        raise unauthorized("OAuth access token is expired or revoked")
+    _check_audience(data.get("aud"))
+
+    claims = {
+        "sub": data["subject"],
+        "client_id": data.get("client_id"),
+        "scopes": data.get("scopes") or [],
+    }
+    _cache_set(cache_key, claims, OAUTH_VERIFY_CACHE_SECONDS)
+    return claims
+
+
+def _authenticate_api_key(token: str) -> AuthUser:
+    from app.config.postgres import get_session
+    from app.util.api_keys import verify_key
+
+    with get_session() as session:
+        record = verify_key(session, token)
+    if record is None:
+        raise unauthorized("API key is invalid, expired or revoked")
+    return AuthUser(
+        user_id=record.user_id,
+        email=record.email,
+        auth_method="api_key",
+        scopes=list(record.scopes),
+        api_key_id=record.id,
+        company_vat_number=record.company_vat_number,
+    )
+
+
+def _resolve_company_vat(email: Optional[str]) -> Optional[str]:
+    if not email:
+        return None
+    from app.config.postgres import get_session
+    from app.crud.company import get_company_by_email
+
+    with get_session() as session:
+        company = get_company_by_email(email=email, session=session)
+        return company.vat_number if company else None
+
+
+async def authenticate_token(token: str) -> AuthUser:
+    """Turn any supported bearer token into an AuthUser, or raise 401."""
+    if not token:
+        raise unauthorized("Authentication required", error=None)
+
+    from app.util.api_keys import looks_like_api_key
+
+    if looks_like_api_key(token):
+        return await asyncio.to_thread(_authenticate_api_key, token)
+
+    if token.startswith(OPAQUE_OAUTH_PREFIX):
+        claims = await asyncio.to_thread(_verify_opaque_oauth, token)
+        email = await asyncio.to_thread(_user_email, claims["sub"])
+        return AuthUser(
+            user_id=claims["sub"],
+            email=email,
+            auth_method="oauth",
+            # Clerk's OAuth scopes are identity scopes (profile, email...);
+            # they say nothing about our resources, so an OAuth grant gets the
+            # same read/write a signed-in user has. The billing portal needs
+            # the app itself or an API key minted with the billing scope.
+            scopes=["read", "write"],
+            oauth_client_id=claims.get("client_id"),
+        )
+
+    payload = decode_token(token)
+    user_id = payload.get("sub")
+    if not user_id:
+        logging.warning("No user ID found in token payload")
+        raise unauthorized("User ID not found in token")
+
+    email = await asyncio.to_thread(_user_email, user_id)
+
+    if _is_oauth_jwt(token, payload):
+        _check_audience(payload.get("aud"))
+        return AuthUser(
+            user_id=user_id,
+            email=email,
+            auth_method="oauth",
+            scopes=["read", "write"],
+            oauth_client_id=payload.get("client_id") or payload.get("azp"),
+        )
+
+    return AuthUser(user_id=user_id, email=email)
+
+
+def required_scope(request: Request) -> str:
+    # The billing portal can change payment methods and cancel the plan, so it
+    # needs an explicit grant. Starting a checkout only produces a payment link
+    # a human still has to complete, so it is an ordinary write.
+    if request.url.path.startswith("/billing/portal"):
+        return "billing"
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return "read"
+    return "write"
+
+
+async def finish_agent_auth(
+    auth_user: AuthUser, scope: str, allow_billing: bool = False
+) -> AuthUser:
+    """Scope check, company resolution, billing gate and metering for agents.
+
+    Human sessions skip all of it: the web app is not metered per request.
+    """
+    if not auth_user.is_agent:
+        return auth_user
+
+    if not auth_user.has_scope(scope):
+        raise HTTPException(
+            status_code=403,
+            detail=f"This credential lacks the '{scope}' scope",
+            headers={"WWW-Authenticate": www_authenticate("insufficient_scope")},
+        )
+
+    if auth_user.company_vat_number is None:
+        auth_user.company_vat_number = await asyncio.to_thread(
+            _resolve_company_vat, auth_user.email
+        )
+
+    from app.services import billing
+
+    reason = await asyncio.to_thread(
+        billing.agent_access_blocked,
+        auth_user.company_vat_number,
+        allow_billing=allow_billing,
+    )
+    if reason == "inactive":
+        raise HTTPException(
+            status_code=402,
+            detail="Billing for this account is not active. "
+            "POST /billing/checkout to resume, or open the billing portal.",
+        )
+    if reason == "allowance":
+        raise HTTPException(
+            status_code=402,
+            detail="This month's free agent allowance is used up. "
+            "GET /billing/plans, then POST /billing/checkout with plan 'agent' "
+            "(pay per use) or 'managed'.",
+        )
+    return auth_user
+
+
+async def get_auth_user(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> AuthUser:
+    """FastAPI dependency: authenticate, enforce scope, meter agent requests."""
+    if credentials is None or not credentials.credentials:
+        raise unauthorized("Authentication required", error=None)
+
+    auth_user = await authenticate_token(credentials.credentials)
+    auth_user = await finish_agent_auth(
+        auth_user,
+        required_scope(request),
+        # Billing and key management stay reachable past the free allowance,
+        # or an agent that ran out could never pay.
+        allow_billing=request.url.path.startswith(("/billing", "/api-keys")),
+    )
+
+    if auth_user.is_agent:
+        from app.services import billing
+
+        billing.record_usage_for(
+            auth_user, "api_request", method=request.method, path=request.url.path
+        )
+    return auth_user

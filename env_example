@@ -16,3 +16,10 @@ POSTGRES_RO_CON_URL
 MCP_ENABLED
 MCP_SQL_TOOL_ENABLED
 FRONTEND_BASE_URL
+
+# Agent access (all optional)
+# PUBLIC_API_BASE_URL=https://api.example.com
+# OAUTH_AUTHORIZATION_SERVER=https://clerk.example.com
+# PROVISIONING_ADMIN_KEY=long-random-string
+# BILLING_ENABLED=false
+# STRIPE_PLAN_PRICES={"agent":["price_base","price_metered_calls"]}

@@ -5,7 +5,7 @@ import uuid
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import HTTPBearer
 from openai import AsyncOpenAI
 
 import app.crud.company as crud_company
@@ -21,7 +21,13 @@ from app.schemas.conversation_schemas import (
     ConversationSummary,
 )
 from app.mcp.context import ToolContext
-from app.util.clerk import AuthUser, get_auth_user
+from app.services.billing import record_usage_for
+from app.util.clerk import (
+    AuthUser,
+    authenticate_token,
+    finish_agent_auth,
+    get_auth_user,
+)
 from app.util.conversations_helper import (
     process_ai_message,
     stream_ai_response,
@@ -207,6 +213,8 @@ async def chat_with_publication(
             ),
         )
 
+        record_usage_for(auth_user, "ai_message", conversation_id=conversation.id)
+
         # Save the AI response
         assistant_message = crud_conversation.add_message(
             conversation_id=conversation.id,
@@ -351,10 +359,11 @@ async def websocket_conversation(
 
         # Authenticate user
         try:
-            credentials = HTTPAuthorizationCredentials(
-                scheme="Bearer", credentials=auth_token
+            auth_user = await asyncio.wait_for(
+                authenticate_token(auth_token), timeout=5.0
             )
-            auth_user = await asyncio.wait_for(get_auth_user(credentials), timeout=5.0)
+            # Chatting writes a conversation, so agents need the write scope.
+            auth_user = await finish_agent_auth(auth_user, "write")
 
             if not auth_user or not auth_user.email:
                 await websocket.send_json(
@@ -634,6 +643,10 @@ async def websocket_conversation(
                     citations_text = "\n".join(citations) if citations else None
 
                     if full_response:
+                        record_usage_for(
+                            auth_user, "ai_message", conversation_id=conversation_id
+                        )
+
                         # Save to database - do this regardless of client connection state
                         try:
                             with get_session() as session:
