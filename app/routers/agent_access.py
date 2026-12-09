@@ -236,6 +236,10 @@ def _find_or_create_clerk_user(req: ProvisionAccountRequest) -> str:
             last_name=req.last_name,
             # Passwordless: they sign in with an email code or a social login.
             skip_password_requirement=True,
+            # The live instance requires a first and last name. A partner or
+            # agent often only has an email; Clerk asks for the rest at first
+            # sign-in instead of refusing the account here.
+            skip_user_requirement=not (req.first_name and req.last_name),
             public_metadata={"onboardingComplete": True},
         )
         return user.id
