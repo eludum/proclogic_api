@@ -65,6 +65,9 @@ COPY ./app /code/app
 # backfill_contracts is the exception -- it drives Playwright, which this image
 # deliberately does not ship (see above) -- so it stays a checkout-only script.
 COPY ./scripts /code/scripts
+# COPY keeps the checkout's file modes, and the pods run as a non-root user: one
+# 0600 file in the checkout would stop the app from starting.
+RUN chmod -R a+rX /code
 
 EXPOSE 80
 
