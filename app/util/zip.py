@@ -84,7 +84,8 @@ def unzip(
 
             return file_map
     except zipfile.BadZipFile as e:
-        logging.error(
+        # A corrupt upload (bad CRC, truncated) is bad input, not an app fault.
+        logging.warning(
             f"Invalid zip file received for {publication_workspace_id}: {str(e)}"
         )
         return {}
