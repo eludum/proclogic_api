@@ -753,30 +753,45 @@ async def download_document_from_url(
     a NamedSpooledFile, so large files go to disk rather than RAM and a
     publication's documents don't all sit in memory at once. Returns a file-like
     object (with .name set) or None if the download fails.
+
+    A transport failure (DNS, connection, timeout) or a 502/503/504 is retried: the
+    AI summary is written once, so a document missed here stays missing from it.
     """
-    try:
+    for attempt in range(1, SEARCH_ATTEMPTS + 1):
         # Small files stay in memory; anything over 2 MiB spills to disk.
         file_data = NamedSpooledFile(max_size=2 * 1024 * 1024)
-        async with client.stream("GET", url, timeout=300) as r:  # 5 min timeout
-            if r.status_code != 200:
-                file_data.close()
+        try:
+            async with client.stream("GET", url, timeout=300) as r:  # 5 min timeout
+                if r.status_code == 200:
+                    async for chunk in r.aiter_bytes(65536):
+                        file_data.write(chunk)
+                    file_data.seek(0)
+                    file_data.name = filename
+                    return file_data
+            file_data.close()
+            if r.status_code not in _RETRYABLE_SEARCH_STATUS or attempt == SEARCH_ATTEMPTS:
                 logging.error(
                     f"Failed to download document {filename}: {r.status_code}"
                 )
                 return None
-            async for chunk in r.aiter_bytes(65536):
-                file_data.write(chunk)
+            failure = f"HTTP {r.status_code}"
+        except httpx.TransportError as e:
+            file_data.close()
+            failure = f"{type(e).__name__}: {e}"
+            if attempt == SEARCH_ATTEMPTS:
+                logging.error("Error downloading document %s: %s", filename, failure, exc_info=True)
+                return None
+        except Exception as e:
+            file_data.close()
+            logging.error("Error downloading document %s: %s: %s", filename, type(e).__name__, e, exc_info=True)
+            return None
 
-        file_data.seek(0)
-        file_data.name = filename
-        return file_data
-
-    except asyncio.TimeoutError:
-        logging.error(f"Timeout while downloading document {filename}")
-        return None
-    except Exception as e:
-        logging.error("Error downloading document %s: %s: %s", filename, type(e).__name__, e, exc_info=True)
-        return None
+        delay = SEARCH_RETRY_BACKOFF_SECONDS * attempt
+        logging.warning(
+            "Download of document %s failed (%s); retrying in %.0fs (attempt %d/%d)",
+            filename, failure, delay, attempt, SEARCH_ATTEMPTS,
+        )
+        await asyncio.sleep(delay)
 
 
 @redis_cache("pubproc:documents")
