@@ -18,6 +18,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from anyio.from_thread import start_blocking_portal
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import select, text
@@ -91,7 +92,13 @@ def fakes(monkeypatch):
 def client():
     from app.main import proclogic
 
-    return TestClient(proclogic)
+    test_client = TestClient(proclogic)
+    # One event loop for the whole test, like a real server. By default each request
+    # gets its own, and closing it cancels the fire-and-forget usage reporting.
+    with start_blocking_portal() as portal:
+        test_client.portal = portal
+        yield test_client
+        test_client.portal = None
 
 
 def new_vat():
