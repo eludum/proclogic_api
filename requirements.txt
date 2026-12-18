@@ -42,6 +42,7 @@ python-jose[cryptography]==3.5.0
 fastapi-pagination==0.16.4
 beautifulsoup4==4.15.0
 html2text==2025.4.15
+pypdf==7.4.1
 stripe==17.1.0
 playwright==1.65.3
 python-dateutil==4.0.0

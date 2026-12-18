@@ -69,6 +69,7 @@ pydantic-settings==2.16.4
 pydantic_core==2.50.5
 Pygments==2.21.0
 PyJWT==2.15.1
+pypdf==7.4.1
 python-dateutil==4.0.0
 python-dotenv==1.2.4
 python-jose==3.5.0
