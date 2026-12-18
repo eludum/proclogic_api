@@ -31,6 +31,11 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip check \
     && pip uninstall -y pip
 
+# Tokenizer and stopword data for keyword extraction. Baked in: the pods have a
+# read-only filesystem, and startup should not depend on a download.
+RUN python -c "import nltk, sys; sys.exit(not all(nltk.download(p, download_dir='/opt/venv/nltk_data') for p in ('punkt_tab', 'stopwords')))" \
+    && rm -f /opt/venv/nltk_data/*/*.zip
+
 # ── Runtime: slim base + the prebuilt venv only (no compiler, no build tools) ──
 FROM python:3.14-slim AS runtime
 

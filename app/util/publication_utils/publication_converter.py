@@ -35,12 +35,23 @@ from app.util.publication_utils.nuts_codes import (
 
 
 
-# Try to download NLTK data, with fallback if it fails
-try:
-    nltk.download("punkt", quiet=True)
-    nltk.download("stopwords", quiet=True)
-except:
-    logging.warning("Could not download NLTK data. Keyword extraction will be limited.")
+# The image ships this data (Dockerfile); only a bare checkout downloads it.
+def _ensure_nltk_data() -> None:
+    for path, package in (
+        ("tokenizers/punkt_tab", "punkt_tab"),
+        ("corpora/stopwords", "stopwords"),
+    ):
+        try:
+            nltk.data.find(path)
+        except LookupError:
+            if not nltk.download(package, quiet=True):
+                logging.warning(
+                    "Could not download NLTK data %s. Keyword extraction will be limited.",
+                    package,
+                )
+
+
+_ensure_nltk_data()
 
 
 class PublicationText(BaseModel):
