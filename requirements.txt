@@ -17,14 +17,14 @@
 #
 # Last bumped to the latest release of every pin on 2026-12-09.
 
-fastapi[all]==0.166.0
-uvicorn[standard]==0.56.0
+fastapi[all]==0.168.3
+uvicorn[standard]==0.58.0
 gunicorn==27.0.1
-openai==3.66.0
-mcp==2.3.0
+openai==3.74.1
+mcp==2.4.0
 httpx==0.29.0
-python-multipart==0.0.34
-redis==8.2.0
+python-multipart==0.0.37
+redis==8.2.1
 pydantic==2.14.4
 pydantic-settings==2.16.4
 # 2.1 makes a bare postgresql:// URL load psycopg (v3), which is not installed;
@@ -37,12 +37,12 @@ asyncpg==0.32.0
 numpy==2.5.5
 python-dotenv==1.2.4
 nltk==3.10.4
-clerk-backend-api==7.2.0
+clerk-backend-api==7.3.0
 python-jose[cryptography]==3.5.0
-fastapi-pagination==0.16.4
+fastapi-pagination==0.17.0
 beautifulsoup4==4.15.0
 html2text==2025.4.15
-pypdf==7.4.1
-stripe==17.1.0
-playwright==1.65.3
+pypdf==7.4.2
+stripe==17.2.0
+playwright==1.66.1
 python-dateutil==4.0.0

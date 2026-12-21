@@ -8,7 +8,7 @@
 # rebuild could have moved the interpreter under the app without anything in the
 # repo changing. 3.14-slim still receives patch and OS security updates, which a
 # digest pin would freeze out.
-FROM python:3.14-slim AS builder
+FROM python:3.15-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
@@ -37,7 +37,7 @@ RUN python -c "import nltk, sys; sys.exit(not all(nltk.download(p, download_dir=
     && rm -f /opt/venv/nltk_data/*/*.zip
 
 # ── Runtime: slim base + the prebuilt venv only (no compiler, no build tools) ──
-FROM python:3.14-slim AS runtime
+FROM python:3.15-slim AS runtime
 
 # Pull Debian security fixes that landed after the python:3.14-slim tag was last
 # rebuilt, instead of waiting for upstream to republish it. And drop the base
